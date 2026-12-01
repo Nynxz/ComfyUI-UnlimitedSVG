@@ -80,19 +80,20 @@ def main() -> None:
     node_list = asyncio.run(ext.get_node_list())
     node_ids = [n.define_schema().node_id for n in node_list]
     print("Registered V3 nodes:", node_ids)
-    assert len(node_list) == 5
+    assert len(node_list) == 4
 
     nodes = pack.unlimited_svg.nodes
     os.makedirs(args.out, exist_ok=True)
 
-    # 1. Load via UnlimitedSVG_LoadModel
-    t0 = time.time()
-    (clip,) = nodes.LoadUnlimitedSVGModel.execute(args.ckpt, dtype="auto").args
-    t_load = time.time() - t0
-    print(f"Loaded Unlimited-SVG model via LoadUnlimitedSVGModel in {t_load:.2f}s (compute_dtype={clip.cond_stage_model.compute_dtype})")
-
-    # Verify stock Load CLIP hook detects the same checkpoint cleanly (lightweight key check)
+    # 1. Load via ComfyUI's stock Load CLIP hook
     assert getattr(comfy.sd.load_text_encoder_state_dicts, "_unlimited_svg", False), "Stock Load CLIP hook not registered!"
+    t0 = time.time()
+    sd = comfy.utils.load_torch_file(args.ckpt, safe_load=True)
+    clip = comfy.sd.load_text_encoder_state_dicts(
+        [sd], embedding_directory=None, clip_type=comfy.sd.CLIPType.STABLE_DIFFUSION
+    )
+    t_load = time.time() - t0
+    print(f"Loaded Unlimited-SVG model via stock Load CLIP in {t_load:.2f}s (compute_dtype={clip.cond_stage_model.compute_dtype})")
 
     # 2. Run UnlimitedSVG_ImageToSVG
     image, mask = load_image_and_mask(args.image)

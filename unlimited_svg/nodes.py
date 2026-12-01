@@ -14,12 +14,7 @@ import random
 import folder_paths
 from comfy_api.latest import IO, UI
 
-from .integration import (
-    UnlimitedSVGTE,
-    list_unlimited_svg_models,
-    load_unlimited_svg_clip,
-    resolve_model_path,
-)
+from .integration import UnlimitedSVGTE
 from .model import DEFAULT_PROMPT, crop_svg_viewbox, extract_svg
 
 logger = logging.getLogger("UnlimitedSVG")
@@ -29,47 +24,6 @@ CAT = "image/svg"
 
 def _make_svg_object(svg_strings: list[str]) -> IO.SVG.Type:
     return IO.SVG.Type([io.BytesIO(s.encode("utf-8")) for s in svg_strings])
-
-
-class LoadUnlimitedSVGModel(IO.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return IO.Schema(
-            node_id="UnlimitedSVG_LoadModel",
-            display_name="Load Unlimited-SVG Model",
-            category=CAT,
-            search_aliases=["unlimited svg", "load unlimited svg", "svg model", "baidu svg"],
-            description=(
-                "Load Baidu Unlimited-SVG weights (.safetensors) from models/unlimited_svg or "
-                "models/text_encoders as a native ComfyUI CLIP with automatic ModelPatcher VRAM offloading. "
-                "You can also load Unlimited-SVG directly with ComfyUI's stock Load CLIP node."
-            ),
-            inputs=[
-                IO.Combo.Input(
-                    "model_name",
-                    options=list_unlimited_svg_models(),
-                    tooltip="Unlimited-SVG .safetensors checkpoint in models/unlimited_svg or models/text_encoders.",
-                ),
-                IO.Combo.Input(
-                    "dtype",
-                    options=["auto", "bf16", "fp32"],
-                    default="auto",
-                    tooltip="auto selects bf16 on BF16-capable GPUs (~6.7 GB VRAM) and fp32 on CPU.",
-                ),
-            ],
-            outputs=[
-                IO.Clip.Output(
-                    display_name="model",
-                    tooltip="Native ComfyUI CLIP wrapping Unlimited-SVG; connect to Unlimited-SVG Image to SVG or Generate Text.",
-                )
-            ],
-        )
-
-    @classmethod
-    def execute(cls, model_name: str, dtype: str = "auto") -> IO.NodeOutput:
-        ckpt_path = resolve_model_path(model_name)
-        clip = load_unlimited_svg_clip(ckpt_path, dtype_choice=dtype)
-        return IO.NodeOutput(clip)
 
 
 class UnlimitedSVGImageToSVG(IO.ComfyNode):
@@ -88,7 +42,7 @@ class UnlimitedSVGImageToSVG(IO.ComfyNode):
             inputs=[
                 IO.Clip.Input(
                     "model",
-                    tooltip="Unlimited-SVG model from Load Unlimited-SVG Model or stock Load CLIP.",
+                    tooltip="Unlimited-SVG model loaded via ComfyUI's stock Load CLIP node.",
                 ),
                 IO.Image.Input(
                     "image",
@@ -223,8 +177,7 @@ class UnlimitedSVGImageToSVG(IO.ComfyNode):
     ) -> IO.NodeOutput:
         if not isinstance(getattr(model, "cond_stage_model", None), UnlimitedSVGTE):
             raise TypeError(
-                "Unlimited-SVG Image to SVG requires an Unlimited-SVG model loaded via "
-                "Load Unlimited-SVG Model or ComfyUI's stock Load CLIP node."
+                "Unlimited-SVG Image to SVG requires an Unlimited-SVG model loaded via ComfyUI's stock Load CLIP node."
             )
 
         batch_size = int(image.shape[0])
@@ -373,7 +326,6 @@ class StringToSVG(IO.ComfyNode):
 
 
 NODES = [
-    LoadUnlimitedSVGModel,
     UnlimitedSVGImageToSVG,
     PreviewSVG,
     SVGToString,

@@ -16,7 +16,7 @@ Usage:
     python scripts/convert.py \
         --input model-00001-of-000001.safetensors \
         --tokenizer tokenizer.json \
-        --output ComfyUI/models/unlimited_svg/unlimited_svg_bf16.safetensors
+        --output ComfyUI/models/text_encoders/unlimited_svg_bf16.safetensors
 """
 
 from __future__ import annotations

@@ -1,19 +1,16 @@
 """Native ComfyUI CLIP / TextEncoder integration for Baidu Unlimited-SVG.
 
 After `register()`:
-  - Stock `Load CLIP` (`CLIPLoader`) automatically detects any Unlimited-SVG `.safetensors`
-    checkpoint in `models/text_encoders` (both raw HuggingFace `model-00001-of-000001.safetensors`
-    and stacked/quantized converted files) and returns a native ComfyUI `CLIP`.
-  - That `CLIP` works seamlessly with both our dedicated `Unlimited-SVG Image to SVG` node
-    and ComfyUI's stock `Generate Text` (`TextGenerateV2`) node.
-  - `Load Unlimited-SVG Model` also searches `models/unlimited_svg` in addition to `models/text_encoders`.
+  - Stock `Load CLIP` (`CLIPLoader`) automatically detects an Unlimited-SVG `.safetensors`
+    checkpoint in `models/text_encoders` and returns a native ComfyUI `CLIP`.
+  - That `CLIP` works seamlessly with both `Unlimited-SVG Image to SVG` and ComfyUI's
+    stock `Generate Text` (`TextGenerateV2`) node.
 """
 
 from __future__ import annotations
 
 import gzip
 import logging
-import os
 from typing import Any, Optional
 
 import torch
@@ -22,7 +19,6 @@ import comfy.model_management
 import comfy.ops
 import comfy.sd
 import comfy.utils
-import folder_paths
 
 from .model import (
     BOS_TOKEN_ID,
@@ -31,7 +27,6 @@ from .model import (
     IMAGE_TOKEN,
     UnlimitedSVGForCausalLM,
     is_unlimited_svg_state_dict,
-    num_image_tokens_for_size,
     prepare_state_dict,
     preprocess_comfy_image,
 )
@@ -65,45 +60,6 @@ def _decode_embedded_tokenizer(raw: Any):
     else:
         json_str = data.decode("utf-8")
     return Tokenizer.from_str(json_str)
-
-
-def register_model_folders() -> None:
-    """Register `models/unlimited_svg` in ComfyUI's folder_paths (idempotent)."""
-    models_dir = folder_paths.models_dir
-    svg_dir = os.path.join(models_dir, "unlimited_svg")
-    os.makedirs(svg_dir, exist_ok=True)
-    if "unlimited_svg" not in folder_paths.folder_names_and_paths:
-        folder_paths.add_model_folder_path("unlimited_svg", svg_dir)
-        folder_paths.folder_names_and_paths["unlimited_svg"] = (
-            folder_paths.folder_names_and_paths["unlimited_svg"][0],
-            folder_paths.supported_pt_extensions,
-        )
-
-
-def list_unlimited_svg_models() -> list[str]:
-    """List candidate checkpoints from `models/unlimited_svg` and `models/text_encoders`."""
-    register_model_folders()
-    seen: set[str] = set()
-    out: list[str] = []
-    for folder in ("unlimited_svg", "text_encoders"):
-        for name in folder_paths.get_filename_list(folder):
-            if name not in seen:
-                seen.add(name)
-                out.append(name)
-    return out
-
-
-def resolve_model_path(model_name: str) -> str:
-    if os.path.isfile(model_name):
-        return model_name
-    register_model_folders()
-    for folder in ("unlimited_svg", "text_encoders"):
-        path = folder_paths.get_full_path(folder, model_name)
-        if path is not None:
-            return path
-    raise FileNotFoundError(
-        f"Unlimited-SVG model '{model_name}' not found in models/unlimited_svg or models/text_encoders."
-    )
 
 
 class UnlimitedSVGTokenizer:
@@ -369,19 +325,6 @@ def clip_target():
     return Target()
 
 
-def _resolve_load_dtype(dtype_choice: str) -> torch.dtype:
-    if dtype_choice == "fp32":
-        return torch.float32
-    if dtype_choice == "bf16":
-        return torch.bfloat16
-    dev = comfy.model_management.get_torch_device()
-    if comfy.model_management.is_device_cpu(dev):
-        return torch.float32
-    if comfy.model_management.should_use_bf16(dev):
-        return torch.bfloat16
-    return torch.float32
-
-
 def _extract_tokenizer_data(sd: dict[str, torch.Tensor], extra: Optional[dict] = None) -> dict[str, Any]:
     tok_data = dict(extra) if extra else {}
     if TOKENIZER_KEY in sd:
@@ -389,38 +332,8 @@ def _extract_tokenizer_data(sd: dict[str, torch.Tensor], extra: Optional[dict] =
     return tok_data
 
 
-def load_unlimited_svg_clip(model_path: str, dtype_choice: str = "auto") -> comfy.sd.CLIP:
-    """Load an Unlimited-SVG checkpoint into a native ComfyUI `CLIP` (with ModelPatcher offloading)."""
-    sd, metadata = comfy.utils.load_torch_file(model_path, safe_load=True, return_metadata=True)
-    if not is_unlimited_svg_state_dict(sd):
-        raise ValueError(
-            f"'{os.path.basename(model_path)}' does not look like a Baidu Unlimited-SVG checkpoint "
-            "(missing DeepEncoder / Unlimited-SVG keys)."
-        )
-    tok_data = _extract_tokenizer_data(sd, metadata)
-    quant = comfy.utils.detect_layer_quantization(sd, "")
-    model_options: dict[str, Any] = {
-        "initial_device": comfy.model_management.text_encoder_offload_device(),
-    }
-    if quant is not None:
-        model_options["quantization_metadata"] = quant
-    elif dtype_choice != "auto":
-        model_options["dtype"] = _resolve_load_dtype(dtype_choice)
-
-    return comfy.sd.CLIP(
-        clip_target(),
-        embedding_directory=folder_paths.get_folder_paths("embeddings"),
-        tokenizer_data=tok_data,
-        parameters=comfy.utils.calculate_parameters(sd),
-        state_dict=[sd],
-        model_options=model_options,
-    )
-
-
 def register() -> None:
-    """Register Unlimited-SVG folder and hook ComfyUI's stock Load CLIP loader (non-destructive)."""
-    register_model_folders()
-
+    """Hook ComfyUI's stock Load CLIP loader (non-destructive, idempotent)."""
     load_te = comfy.sd.load_text_encoder_state_dicts
     if not getattr(load_te, "_unlimited_svg", False):
         def load_text_encoder_state_dicts(state_dicts=[], **kwargs):
@@ -449,4 +362,4 @@ def register() -> None:
 
         load_text_encoder_state_dicts._unlimited_svg = True
         comfy.sd.load_text_encoder_state_dicts = load_text_encoder_state_dicts
-        logger.info("Unlimited-SVG: registered native support with Load CLIP and models/unlimited_svg")
+        logger.info("Unlimited-SVG: registered native support with Load CLIP")

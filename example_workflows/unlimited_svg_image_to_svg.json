@@ -22,18 +22,18 @@
     },
     {
       "id": 2,
-      "type": "UnlimitedSVG_LoadModel",
+      "type": "CLIPLoader",
       "pos": [80, 490],
-      "size": [320, 100],
+      "size": [320, 106],
       "flags": {},
       "order": 1,
       "mode": 0,
       "inputs": [],
       "outputs": [
-        { "name": "model", "type": "CLIP", "links": [3] }
+        { "name": "CLIP", "type": "CLIP", "links": [3] }
       ],
-      "properties": { "Node name for S&R": "UnlimitedSVG_LoadModel" },
-      "widgets_values": ["unlimited_svg_bf16.safetensors", "auto"]
+      "properties": { "Node name for S&R": "CLIPLoader" },
+      "widgets_values": ["unlimited_svg_bf16.safetensors", "stable_diffusion", "default"]
     },
     {
       "id": 3,
