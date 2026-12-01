@@ -1,0 +1,423 @@
+"""Native ComfyUI CLIP / TextEncoder integration for Baidu Unlimited-SVG.
+
+After `register()`:
+  - Stock `Load CLIP` (`CLIPLoader`) automatically detects any Unlimited-SVG `.safetensors`
+    checkpoint in `models/text_encoders` (both raw HuggingFace `model-00001-of-000001.safetensors`
+    and stacked/quantized converted files) and returns a native ComfyUI `CLIP`.
+  - That `CLIP` works seamlessly with both our dedicated `Unlimited-SVG Image to SVG` node
+    and ComfyUI's stock `Generate Text` (`TextGenerateV2`) node.
+  - `Load Unlimited-SVG Model` also searches `models/unlimited_svg` in addition to `models/text_encoders`.
+"""
+
+from __future__ import annotations
+
+import gzip
+import logging
+import os
+from typing import Any, Optional
+
+import torch
+
+import comfy.model_management
+import comfy.ops
+import comfy.sd
+import comfy.utils
+import folder_paths
+
+from .model import (
+    BOS_TOKEN_ID,
+    DEFAULT_PROMPT,
+    EOS_TOKEN_ID,
+    IMAGE_TOKEN,
+    UnlimitedSVGForCausalLM,
+    is_unlimited_svg_state_dict,
+    num_image_tokens_for_size,
+    prepare_state_dict,
+    preprocess_comfy_image,
+)
+
+logger = logging.getLogger("UnlimitedSVG")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TOKENIZER_GZ = os.path.join(ROOT, "tokenizer", "tokenizer.json.gz")
+_TOKENIZER_CACHE = None
+
+
+def _load_tokenizer():
+    global _TOKENIZER_CACHE
+    if _TOKENIZER_CACHE is None:
+        from tokenizers import Tokenizer
+
+        with gzip.open(_TOKENIZER_GZ, "rt", encoding="utf-8") as f:
+            _TOKENIZER_CACHE = Tokenizer.from_str(f.read())
+    return _TOKENIZER_CACHE
+
+
+def register_model_folders() -> None:
+    """Register `models/unlimited_svg` in ComfyUI's folder_paths (idempotent)."""
+    models_dir = folder_paths.models_dir
+    svg_dir = os.path.join(models_dir, "unlimited_svg")
+    os.makedirs(svg_dir, exist_ok=True)
+    if "unlimited_svg" not in folder_paths.folder_names_and_paths:
+        folder_paths.add_model_folder_path("unlimited_svg", svg_dir)
+        folder_paths.folder_names_and_paths["unlimited_svg"] = (
+            folder_paths.folder_names_and_paths["unlimited_svg"][0],
+            folder_paths.supported_pt_extensions,
+        )
+
+
+def list_unlimited_svg_models() -> list[str]:
+    """List candidate checkpoints from `models/unlimited_svg` and `models/text_encoders`."""
+    register_model_folders()
+    seen: set[str] = set()
+    out: list[str] = []
+    for folder in ("unlimited_svg", "text_encoders"):
+        for name in folder_paths.get_filename_list(folder):
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+    return out
+
+
+def resolve_model_path(model_name: str) -> str:
+    if os.path.isfile(model_name):
+        return model_name
+    register_model_folders()
+    for folder in ("unlimited_svg", "text_encoders"):
+        path = folder_paths.get_full_path(folder, model_name)
+        if path is not None:
+            return path
+    raise FileNotFoundError(
+        f"Unlimited-SVG model '{model_name}' not found in models/unlimited_svg or models/text_encoders."
+    )
+
+
+class UnlimitedSVGTokenizer:
+    """ComfyUI CLIP-compatible tokenizer for Unlimited-SVG."""
+
+    def __init__(self, embedding_directory=None, tokenizer_data=None):
+        self.tok = _load_tokenizer()
+
+    def encode(self, text: str) -> list[int]:
+        return self.tok.encode(text, add_special_tokens=False).ids
+
+    def decode(self, token_ids, skip_special_tokens: bool = True) -> str:
+        return self.tok.decode(list(token_ids), skip_special_tokens=skip_special_tokens)
+
+    def tokenize_with_weights(
+        self,
+        text: str,
+        return_word_ids: bool = False,
+        image: Optional[torch.Tensor] = None,
+        images: Optional[list[torch.Tensor]] = None,
+        mask: Optional[torch.Tensor] = None,
+        image_size: int = 2048,
+        alpha_bg: tuple[int, int, int] = (255, 255, 255),
+        skip_template: bool = False,
+        **kwargs,
+    ) -> dict[str, list[list[tuple[Any, float]]]]:
+        """Build token stream matching `modeling_unlimitedsvg.py` plain SFT prompt formatting.
+
+        Image placeholders are carried as `{"type": "image", "data": tensor, "image_size": int}`
+        dicts and expanded into DeepEncoder embeddings inside `UnlimitedSVGTE.embeds`.
+        """
+        img_list: list[torch.Tensor] = []
+        if image is not None:
+            if image.ndim == 4:
+                for i in range(image.shape[0]):
+                    img_list.append(image[i])
+            else:
+                img_list.append(image)
+        if images:
+            for im in images:
+                if im is None:
+                    continue
+                if im.ndim == 4:
+                    for i in range(im.shape[0]):
+                        img_list.append(im[i])
+                else:
+                    img_list.append(im)
+
+        prompt = (text or "").strip()
+        if not prompt and img_list and not skip_template:
+            prompt = DEFAULT_PROMPT
+        elif img_list and IMAGE_TOKEN not in prompt and not skip_template:
+            prompt = f"{IMAGE_TOKEN} {prompt}"
+
+        splits = prompt.split(IMAGE_TOKEN)
+        items: list[Any] = [BOS_TOKEN_ID]
+
+        for idx, img in enumerate(img_list):
+            if idx < len(splits):
+                seg = splits[idx]
+                if seg:
+                    items.extend(self.encode(seg))
+            img_mask = None
+            if mask is not None:
+                if mask.ndim == 3:
+                    img_mask = mask[min(idx, mask.shape[0] - 1)]
+                else:
+                    img_mask = mask
+            pixel_values = preprocess_comfy_image(img, mask=img_mask, image_size=image_size, alpha_bg=alpha_bg)
+            items.append({"type": "image", "data": pixel_values, "image_size": image_size})
+
+        tail = IMAGE_TOKEN.join(splits[len(img_list) :]) if len(splits) > len(img_list) else ""
+        if tail:
+            items.extend(self.encode(tail))
+
+        return {"unlimited_svg": [[(item, 1.0) for item in items]]}
+
+    def state_dict(self) -> dict:
+        return {}
+
+
+def _sample_next_token(
+    logits: torch.Tensor,
+    do_sample: bool,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    gen: torch.Generator,
+) -> int:
+    if not do_sample or temperature <= 0.0:
+        return int(logits.argmax())
+    logits = logits / float(temperature)
+    if top_k and top_k > 0:
+        k = min(int(top_k), logits.shape[-1])
+        kth = torch.topk(logits, k)[0][-1]
+        logits = logits.masked_fill(logits < kth, float("-inf"))
+    probs = torch.softmax(logits, dim=-1)
+    if min_p and min_p > 0.0:
+        probs = probs.masked_fill(probs < float(min_p) * probs.max(), 0.0)
+    if top_p and top_p < 1.0:
+        sorted_p, idx = probs.sort(descending=True)
+        drop = sorted_p.cumsum(-1) - sorted_p > float(top_p)
+        probs = probs.scatter(0, idx, sorted_p.masked_fill(drop, 0.0))
+    total = probs.sum()
+    if total <= 0.0 or not torch.isfinite(total):
+        return int(logits.argmax())
+    probs = probs / total
+    return int(torch.multinomial(probs.cpu(), 1, generator=gen))
+
+
+class UnlimitedSVGTE(torch.nn.Module):
+    """ComfyUI CLIP `cond_stage_model` wrapping `UnlimitedSVGForCausalLM`."""
+
+    def __init__(self, device="cpu", dtype=None, model_options=None, **kwargs):
+        super().__init__()
+        model_options = model_options or {}
+        quant = model_options.get("quantization_metadata", None)
+        # Native trained dtype is bfloat16; avoid silently downcasting bf16 weights to fp16
+        # when loaded through stock Load CLIP (whose default text_encoder_dtype may be fp16).
+        if quant is None and (dtype is None or dtype == torch.float16):
+            dtype = torch.bfloat16
+        ops = model_options.get("custom_operations", None) or (
+            comfy.ops.mixed_precision_ops(quant, dtype, full_precision_mm=True) if quant else comfy.ops.manual_cast
+        )
+        self.net = UnlimitedSVGForCausalLM(device=device, dtype=dtype, ops=ops)
+        self.dtypes = {dtype}
+        self.compute_dtype = torch.float32 if dtype == torch.float32 else torch.bfloat16
+        self.execution_device = None
+
+    def set_clip_options(self, options: dict) -> None:
+        self.execution_device = options.get("execution_device", self.execution_device)
+
+    def reset_clip_options(self) -> None:
+        self.execution_device = None
+
+    def load_sd(self, sd: dict[str, torch.Tensor]):
+        prepared = prepare_state_dict(sd)
+        assign = getattr(self, "can_assign_sd", False)
+        missing, unexpected = self.net.load_state_dict(prepared, strict=False, assign=assign)
+        if missing:
+            logger.warning("Unlimited-SVG missing %d keys (first 5: %s)", len(missing), missing[:5])
+        if unexpected:
+            logger.debug("Unlimited-SVG ignored %d unexpected keys (first 5: %s)", len(unexpected), unexpected[:5])
+        return missing, unexpected
+
+    def memory_estimation_function(self, tokens, device=None) -> int:
+        # Chunked SAM-ViT-B + CLIP-L-14 activations (~1.4 GB) + KV cache headroom (~1.6 GB).
+        n_images = 0
+        if tokens:
+            for t in next(iter(tokens.values()))[0]:
+                if isinstance(t[0], dict) and t[0].get("type") == "image":
+                    n_images += 1
+        return max(1, n_images) * 1_500_000_000 + 1_500_000_000
+
+    def _build_embeds(self, items: list[Any], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        parts: list[torch.Tensor] = []
+        run: list[int] = []
+        for item in items + [None]:
+            if isinstance(item, int):
+                run.append(item)
+                continue
+            if run:
+                tok_ids = torch.tensor([run], dtype=torch.long, device=device)
+                parts.append(self.net.model.embed_tokens(tok_ids, out_dtype=dtype)[0])
+                run = []
+            if isinstance(item, dict) and item.get("type") == "image":
+                pix = item["data"].to(device=device, dtype=dtype)
+                parts.append(self.net.model.encode_image(pix))
+        return torch.cat(parts, dim=0).unsqueeze(0)
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        tokens,
+        do_sample: bool = False,
+        max_length: int = 30000,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        seed: Optional[int] = None,
+        presence_penalty: float = 0.0,
+        mtp: Any = True,
+        no_repeat_ngram_size: int = 0,
+    ) -> list[int]:
+        device = self.execution_device or comfy.model_management.get_torch_device()
+        dtype = self.compute_dtype
+        if comfy.model_management.is_device_cpu(device) and dtype == torch.bfloat16:
+            dtype = torch.float32
+
+        items = [t[0] for t in next(iter(tokens.values()))[0]]
+        x = self._build_embeds(items, device, dtype)
+
+        max_pos = self.net.config.max_position_embeddings
+        prompt_len = int(x.shape[1])
+        budget = min(int(max_length), max(1, max_pos - prompt_len - 1))
+        state = self.net.model.init_state(prompt_len + budget + 1, device=device, dtype=dtype)
+
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) if seed is not None else 0)
+        out: list[int] = []
+        seen_set: set[int] = set()
+        use_rep = repetition_penalty != 1.0
+        use_pres = presence_penalty != 0.0
+        use_ngram = int(no_repeat_ngram_size or 0) > 0
+        ngram_n = int(no_repeat_ngram_size or 0)
+        ngram_table: dict[tuple[int, ...], set[int]] = {}
+
+        pbar = comfy.utils.ProgressBar(budget)
+        token_buf = torch.empty((1, 1), dtype=torch.long, device=device)
+
+        for step in range(budget):
+            h = self.net.model.forward_embeds(x, state)[:, -1]
+            logits = self.net.lm_head(h).float()[0]
+
+            if (use_rep or use_pres) and seen_set:
+                seen_idx = torch.tensor(sorted(seen_set), dtype=torch.long, device=device)
+                if use_rep:
+                    vals = logits[seen_idx]
+                    logits[seen_idx] = torch.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
+                if use_pres:
+                    logits[seen_idx] = logits[seen_idx] - presence_penalty
+
+            if use_ngram and len(out) >= ngram_n - 1:
+                prefix = tuple(out[-(ngram_n - 1) :])
+                banned = ngram_table.get(prefix)
+                if banned:
+                    logits[torch.tensor(sorted(banned), dtype=torch.long, device=device)] = float("-inf")
+
+            tok = _sample_next_token(logits, do_sample, temperature, top_k, top_p, min_p, gen)
+            if tok == EOS_TOKEN_ID:
+                break
+
+            if use_ngram and len(out) >= ngram_n - 1:
+                prefix = tuple(out[-(ngram_n - 1) :])
+                ngram_table.setdefault(prefix, set()).add(tok)
+            if use_rep or use_pres:
+                seen_set.add(tok)
+
+            out.append(tok)
+            if (step & 15) == 0:
+                pbar.update_absolute(step + 1, budget)
+                comfy.model_management.throw_exception_if_processing_interrupted()
+
+            token_buf[0, 0] = tok
+            x = self.net.model.embed_tokens(token_buf, out_dtype=dtype)
+
+        pbar.update_absolute(budget, budget)
+        return out
+
+
+def clip_target():
+    class Target:
+        params = {}
+        clip = UnlimitedSVGTE
+        tokenizer = UnlimitedSVGTokenizer
+
+    return Target()
+
+
+def _resolve_load_dtype(dtype_choice: str) -> torch.dtype:
+    if dtype_choice == "fp32":
+        return torch.float32
+    if dtype_choice == "bf16":
+        return torch.bfloat16
+    dev = comfy.model_management.get_torch_device()
+    if comfy.model_management.is_device_cpu(dev):
+        return torch.float32
+    if comfy.model_management.should_use_bf16(dev):
+        return torch.bfloat16
+    return torch.float32
+
+
+def load_unlimited_svg_clip(model_path: str, dtype_choice: str = "auto") -> comfy.sd.CLIP:
+    """Load an Unlimited-SVG checkpoint into a native ComfyUI `CLIP` (with ModelPatcher offloading)."""
+    sd = comfy.utils.load_torch_file(model_path, safe_load=True)
+    if not is_unlimited_svg_state_dict(sd):
+        raise ValueError(
+            f"'{os.path.basename(model_path)}' does not look like a Baidu Unlimited-SVG checkpoint "
+            "(missing DeepEncoder / Unlimited-SVG keys)."
+        )
+    quant = comfy.utils.detect_layer_quantization(sd, "")
+    model_options: dict[str, Any] = {
+        "initial_device": comfy.model_management.text_encoder_offload_device(),
+    }
+    if quant is not None:
+        model_options["quantization_metadata"] = quant
+    elif dtype_choice != "auto":
+        model_options["dtype"] = _resolve_load_dtype(dtype_choice)
+
+    return comfy.sd.CLIP(
+        clip_target(),
+        embedding_directory=folder_paths.get_folder_paths("embeddings"),
+        parameters=comfy.utils.calculate_parameters(sd),
+        state_dict=[sd],
+        model_options=model_options,
+    )
+
+
+def register() -> None:
+    """Register Unlimited-SVG folder and hook ComfyUI's stock Load CLIP loader (non-destructive)."""
+    register_model_folders()
+
+    load_te = comfy.sd.load_text_encoder_state_dicts
+    if not getattr(load_te, "_unlimited_svg", False):
+        def load_text_encoder_state_dicts(state_dicts=[], **kwargs):
+            if len(state_dicts) != 1 or not is_unlimited_svg_state_dict(state_dicts[0]):
+                return load_te(state_dicts, **kwargs)
+            embedding_directory = kwargs.get("embedding_directory")
+            model_options = dict(kwargs.get("model_options", {}))
+            disable_dynamic = kwargs.get("disable_dynamic", False)
+            quant = comfy.utils.detect_layer_quantization(state_dicts[0], "")
+            model_options = {
+                "initial_device": comfy.model_management.text_encoder_offload_device(),
+                **model_options,
+            }
+            if quant is not None:
+                model_options["quantization_metadata"] = quant
+            return comfy.sd.CLIP(
+                clip_target(),
+                embedding_directory=embedding_directory,
+                parameters=comfy.utils.calculate_parameters(state_dicts[0]),
+                state_dict=state_dicts,
+                model_options=model_options,
+                disable_dynamic=disable_dynamic,
+            )
+
+        load_text_encoder_state_dicts._unlimited_svg = True
+        comfy.sd.load_text_encoder_state_dicts = load_text_encoder_state_dicts
+        logger.info("Unlimited-SVG: registered native support with Load CLIP and models/unlimited_svg")

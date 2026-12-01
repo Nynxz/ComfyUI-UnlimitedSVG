@@ -1,0 +1,10 @@
+ComfyUI-UnlimitedSVG
+Native ComfyUI implementation of Baidu Unlimited-SVG
+(https://github.com/baidu/Unlimited-SVG, https://huggingface.co/baidu/Unlimited-SVG).
+
+The DeepEncoder (SAM-ViT-B + CLIP-L-14 + MlpProjector) and DeepSeek-V2 MHA/MoE model
+architecture in unlimited_svg/encoder.py, unlimited_svg/llm.py, and unlimited_svg/model.py,
+together with the bundled tokenizer in tokenizer/tokenizer.json.gz, are adapted from:
+  - Baidu Unlimited-SVG (Copyright (c) 2026 Baidu, MIT License)
+  - DeepSeek-OCR / DeepSeek-V2 (Copyright 2023 DeepSeek-AI, Apache License 2.0)
+  - Segment Anything / ViTDet (Copyright Meta Platforms, Inc., Apache License 2.0)
