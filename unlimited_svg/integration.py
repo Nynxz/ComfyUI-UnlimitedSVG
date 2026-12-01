@@ -38,19 +38,33 @@ from .model import (
 
 logger = logging.getLogger("UnlimitedSVG")
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_TOKENIZER_GZ = os.path.join(ROOT, "tokenizer", "tokenizer.json.gz")
-_TOKENIZER_CACHE = None
+TOKENIZER_KEY = "unlimited_svg_tokenizer_json"
 
 
-def _load_tokenizer():
-    global _TOKENIZER_CACHE
-    if _TOKENIZER_CACHE is None:
-        from tokenizers import Tokenizer
+def _decode_embedded_tokenizer(raw: Any):
+    """Build a `tokenizers.Tokenizer` from embedded uint8 tensor (gzip or UTF-8), bytes, or JSON str."""
+    from tokenizers import Tokenizer
 
-        with gzip.open(_TOKENIZER_GZ, "rt", encoding="utf-8") as f:
-            _TOKENIZER_CACHE = Tokenizer.from_str(f.read())
-    return _TOKENIZER_CACHE
+    if raw is None:
+        raise ValueError(
+            "Unlimited-SVG checkpoint does not contain an embedded tokenizer (`unlimited_svg_tokenizer_json`). "
+            "Download the ComfyUI checkpoint from https://huggingface.co/nynxz/Unlimited-SVG or convert the "
+            "upstream weights with `scripts/convert.py --input ... --tokenizer tokenizer.json --output ...`."
+        )
+    if torch.is_tensor(raw):
+        data = raw.detach().cpu().contiguous().numpy().tobytes()
+    elif isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+    elif isinstance(raw, str):
+        return Tokenizer.from_str(raw)
+    else:
+        raise TypeError(f"Unsupported embedded tokenizer payload type: {type(raw).__name__}")
+
+    if data[:2] == b"\x1f\x8b":
+        json_str = gzip.decompress(data).decode("utf-8")
+    else:
+        json_str = data.decode("utf-8")
+    return Tokenizer.from_str(json_str)
 
 
 def register_model_folders() -> None:
@@ -93,10 +107,12 @@ def resolve_model_path(model_name: str) -> str:
 
 
 class UnlimitedSVGTokenizer:
-    """ComfyUI CLIP-compatible tokenizer for Unlimited-SVG."""
+    """ComfyUI CLIP-compatible tokenizer loaded directly from the checkpoint's embedded tokenizer."""
 
     def __init__(self, embedding_directory=None, tokenizer_data=None):
-        self.tok = _load_tokenizer()
+        raw = (tokenizer_data or {}).get(TOKENIZER_KEY)
+        self._raw_tokenizer = raw
+        self.tok = _decode_embedded_tokenizer(raw)
 
     def encode(self, text: str) -> list[int]:
         return self.tok.encode(text, add_special_tokens=False).ids
@@ -168,6 +184,8 @@ class UnlimitedSVGTokenizer:
         return {"unlimited_svg": [[(item, 1.0) for item in items]]}
 
     def state_dict(self) -> dict:
+        if torch.is_tensor(self._raw_tokenizer):
+            return {TOKENIZER_KEY: self._raw_tokenizer}
         return {}
 
 
@@ -364,14 +382,22 @@ def _resolve_load_dtype(dtype_choice: str) -> torch.dtype:
     return torch.float32
 
 
+def _extract_tokenizer_data(sd: dict[str, torch.Tensor], extra: Optional[dict] = None) -> dict[str, Any]:
+    tok_data = dict(extra) if extra else {}
+    if TOKENIZER_KEY in sd:
+        tok_data[TOKENIZER_KEY] = sd[TOKENIZER_KEY]
+    return tok_data
+
+
 def load_unlimited_svg_clip(model_path: str, dtype_choice: str = "auto") -> comfy.sd.CLIP:
     """Load an Unlimited-SVG checkpoint into a native ComfyUI `CLIP` (with ModelPatcher offloading)."""
-    sd = comfy.utils.load_torch_file(model_path, safe_load=True)
+    sd, metadata = comfy.utils.load_torch_file(model_path, safe_load=True, return_metadata=True)
     if not is_unlimited_svg_state_dict(sd):
         raise ValueError(
             f"'{os.path.basename(model_path)}' does not look like a Baidu Unlimited-SVG checkpoint "
             "(missing DeepEncoder / Unlimited-SVG keys)."
         )
+    tok_data = _extract_tokenizer_data(sd, metadata)
     quant = comfy.utils.detect_layer_quantization(sd, "")
     model_options: dict[str, Any] = {
         "initial_device": comfy.model_management.text_encoder_offload_device(),
@@ -384,6 +410,7 @@ def load_unlimited_svg_clip(model_path: str, dtype_choice: str = "auto") -> comf
     return comfy.sd.CLIP(
         clip_target(),
         embedding_directory=folder_paths.get_folder_paths("embeddings"),
+        tokenizer_data=tok_data,
         parameters=comfy.utils.calculate_parameters(sd),
         state_dict=[sd],
         model_options=model_options,
@@ -400,6 +427,7 @@ def register() -> None:
             if len(state_dicts) != 1 or not is_unlimited_svg_state_dict(state_dicts[0]):
                 return load_te(state_dicts, **kwargs)
             embedding_directory = kwargs.get("embedding_directory")
+            tokenizer_data = _extract_tokenizer_data(state_dicts[0], kwargs.get("tokenizer_data"))
             model_options = dict(kwargs.get("model_options", {}))
             disable_dynamic = kwargs.get("disable_dynamic", False)
             quant = comfy.utils.detect_layer_quantization(state_dicts[0], "")
@@ -412,6 +440,7 @@ def register() -> None:
             return comfy.sd.CLIP(
                 clip_target(),
                 embedding_directory=embedding_directory,
+                tokenizer_data=tokenizer_data,
                 parameters=comfy.utils.calculate_parameters(state_dicts[0]),
                 state_dict=state_dicts,
                 model_options=model_options,

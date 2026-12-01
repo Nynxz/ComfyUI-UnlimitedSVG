@@ -18,7 +18,7 @@ git clone https://github.com/Nynxz/ComfyUI-UnlimitedSVG
 
 ## Model Weights
 
-Download the ready-to-use stacked ComfyUI checkpoint (`unlimited_svg_bf16.safetensors`, 6.21 GB BF16, **~0.39 s load**, MIT license) from **[nynxz/Unlimited-SVG](https://huggingface.co/nynxz/Unlimited-SVG)**:
+Download the single self-contained ComfyUI checkpoint (`unlimited_svg_bf16.safetensors`, 6.21 GB BF16, **~0.39 s load**, includes embedded tokenizer, MIT license) from **[nynxz/Unlimited-SVG](https://huggingface.co/nynxz/Unlimited-SVG)**:
 
 ```
 https://huggingface.co/nynxz/Unlimited-SVG/resolve/main/unlimited_svg_bf16.safetensors
@@ -28,17 +28,20 @@ Place it in either:
 - `ComfyUI/models/unlimited_svg/` (selectable in **Load Unlimited-SVG Model**), or
 - `ComfyUI/models/text_encoders/` (selectable in both **Load Unlimited-SVG Model** and ComfyUI's stock **Load CLIP**).
 
-The tokenizer is bundled inside `tokenizer/tokenizer.json.gz` (1.9 MB) — no extra config or Hugging Face repo files are needed.
+Everything (vision encoder, MoE LLM, and tokenizer) is packaged inside that single `.safetensors` file — no extra config or tokenizer downloads needed.
 
-### Using the Raw Upstream Checkpoint (Optional)
+### Converting from Upstream Weights
 
-The raw upstream Hugging Face checkpoint from **[baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)** (`model-00001-of-000001.safetensors`, 2,710 tensors, ~5.7 s load) also loads directly without conversion. To convert it yourself into the faster stacked `MoEExperts` layout (619 tensors, ~0.39 s load) and strip the unused CLIP `patch_embedding` weight:
+To build `unlimited_svg_bf16.safetensors` yourself from **[baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)** (`model-00001-of-000001.safetensors` + `tokenizer.json`):
 
 ```bash
 python scripts/convert.py \
   --input model-00001-of-000001.safetensors \
+  --tokenizer tokenizer.json \
   --output ComfyUI/models/unlimited_svg/unlimited_svg_bf16.safetensors
 ```
+
+This stacks the 64 experts per MoE layer into ComfyUI `MoEExperts` 3D banks (2,710 → 620 tensors, ~14× faster load), strips the unused CLIP `patch_embedding` tensor, and embeds the compressed tokenizer (~1.9 MB) inside the `.safetensors` file.
 
 ## Workflow
 
@@ -84,7 +87,7 @@ Convert between ComfyUI's native `SVG` type and UTF-8 `STRING` markup (for text 
 
 ## Performance (RTX 5090, 2048×2048 BF16)
 
-| Metric | Raw HF safetensors (2,710 tensors) | Stacked ComfyUI safetensors (619 tensors) |
+| Metric | Raw HF safetensors (2,710 tensors) | ComfyUI stacked + embedded tokenizer (620 tensors) |
 |---|---|---|
 | Model load | 5.67 s | **0.39 s** |
 | Peak VRAM (2048×2048) | **7.24 GB** | **7.24 GB** |

@@ -40,6 +40,8 @@ def prepare_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     out = dict(sd)
     # Unused during inference: CLIP consumes SAM-ViT-B's feature map directly.
     out.pop("model.vision_model.embeddings.patch_embedding.weight", None)
+    # Embedded tokenizer bytes are consumed by UnlimitedSVGTokenizer, not nn.Module weights.
+    out.pop("unlimited_svg_tokenizer_json", None)
     return stack_experts(out)
 
 

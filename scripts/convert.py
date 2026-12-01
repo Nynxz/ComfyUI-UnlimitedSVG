@@ -1,4 +1,4 @@
-"""Convert a raw Baidu Unlimited-SVG safetensors checkpoint into a compact ComfyUI-native file.
+"""Convert a Baidu Unlimited-SVG checkpoint into a single self-contained ComfyUI `.safetensors` file.
 
 Standalone script (requires only `torch` and `safetensors`, no ComfyUI import needed).
 
@@ -7,21 +7,22 @@ What this does:
      (CLIP consumes SAM-ViT-B's feature map directly during inference).
   2. Stacks the 64 per-expert weights per MoE layer (`mlp.experts.{0..63}.{gate,up,down}_proj.weight`)
      into ComfyUI `MoEExperts` 3D banks (`gate_up_proj.weight` [64, 1792, 1280] and `down_proj.weight`
-     [64, 1280, 896]), cutting the tensor count from 2,710 to 621 for faster loading.
-  3. Optionally casts floating weights to `bf16` (native) or `fp32` and embeds clean safetensors metadata.
-
-Note: Raw HuggingFace `model-00001-of-000001.safetensors` also loads directly in ComfyUI-UnlimitedSVG
-without conversion; this script is purely optional for faster load times.
+     [64, 1280, 896]), cutting the tensor count from 2,710 to 619 for ~14x faster loading.
+  3. Embeds the gzipped `tokenizer.json` as a `uint8` tensor (`unlimited_svg_tokenizer_json`, ~1.9 MB)
+     so the entire model + tokenizer lives in one single `.safetensors` file.
+  4. Casts floating weights to `bf16` (native) or `fp32` and writes clean safetensors metadata.
 
 Usage:
     python scripts/convert.py \
         --input model-00001-of-000001.safetensors \
+        --tokenizer tokenizer.json \
         --output ComfyUI/models/unlimited_svg/unlimited_svg_bf16.safetensors
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 import re
 
@@ -29,6 +30,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 EXPERT_KEY_RE = re.compile(r"^((?:.*\.)?mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+TOKENIZER_KEY = "unlimited_svg_tokenizer_json"
 
 
 def stack_experts(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -46,12 +48,29 @@ def stack_experts(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return sd
 
 
+def load_tokenizer_tensor(tokenizer_path: str) -> torch.Tensor:
+    with open(tokenizer_path, "rb") as f:
+        raw = f.read()
+    # Keep already-gzipped payload as-is; otherwise gzip-compress tokenizer.json (10 MB -> 1.9 MB).
+    payload = raw if raw[:2] == b"\x1f\x8b" else gzip.compress(raw, compresslevel=9)
+    return torch.frombuffer(bytearray(payload), dtype=torch.uint8).clone()
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Convert raw Baidu Unlimited-SVG safetensors to stacked ComfyUI format.")
-    ap.add_argument("--input", required=True, help="Path to raw HF model-00001-of-000001.safetensors")
+    ap = argparse.ArgumentParser(
+        description="Convert Baidu Unlimited-SVG safetensors + tokenizer.json into a single ComfyUI file."
+    )
+    ap.add_argument("--input", required=True, help="Path to raw HF model-00001-of-000001.safetensors (or stacked .safetensors)")
+    ap.add_argument("--tokenizer", default=None, help="Path to tokenizer.json (defaults to tokenizer.json next to --input)")
     ap.add_argument("--output", required=True, help="Destination .safetensors path")
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32", "keep"], help="Target weight dtype (default: bf16)")
     args = ap.parse_args()
+
+    tok_path = args.tokenizer
+    if tok_path is None:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(args.input)), "tokenizer.json")
+        if os.path.isfile(candidate):
+            tok_path = candidate
 
     print(f"Loading {args.input}...")
     sd = load_file(args.input, device="cpu")
@@ -62,9 +81,20 @@ def main() -> None:
     sd.pop("model.vision_model.embeddings.patch_embedding.weight", None)
     sd = stack_experts(sd)
 
+    if tok_path is not None:
+        print(f"Embedding tokenizer from {tok_path}...")
+        sd[TOKENIZER_KEY] = load_tokenizer_tensor(tok_path)
+    elif TOKENIZER_KEY not in sd:
+        raise FileNotFoundError(
+            "No tokenizer found. Pass `--tokenizer path/to/tokenizer.json` to embed it in the checkpoint."
+        )
+
     if args.dtype != "keep":
         target = torch.bfloat16 if args.dtype == "bf16" else torch.float32
-        sd = {k: (v.to(target).contiguous() if v.is_floating_point() else v.contiguous()) for k, v in sd.items()}
+        sd = {
+            k: (v.to(target).contiguous() if v.is_floating_point() else v.contiguous())
+            for k, v in sd.items()
+        }
     else:
         sd = {k: v.contiguous() for k, v in sd.items()}
 
@@ -76,10 +106,12 @@ def main() -> None:
             "format": "pt",
             "model": "baidu/Unlimited-SVG",
             "layout": "comfyui_moe_banks",
+            "embedded_tokenizer": TOKENIZER_KEY,
         },
     )
     size_gb = os.path.getsize(args.output) / (1024**3)
-    print(f"Saved {args.output} ({size_gb:.2f} GB, {raw_count} -> {len(sd)} tensors, dtype={args.dtype})")
+    tok_mb = sd[TOKENIZER_KEY].numel() / (1024**2)
+    print(f"Saved {args.output} ({size_gb:.2f} GB, {raw_count} -> {len(sd)} tensors, tokenizer={tok_mb:.2f} MB, dtype={args.dtype})")
 
 
 if __name__ == "__main__":
