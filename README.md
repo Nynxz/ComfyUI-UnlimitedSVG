@@ -21,7 +21,7 @@ git clone https://github.com/Nynxz/ComfyUI-UnlimitedSVG
 Download the single self-contained ComfyUI checkpoint (`unlimited_svg_bf16.safetensors`, 6.21 GB BF16, **~0.36 s load**, includes embedded tokenizer, MIT license) from **[nynxz/Unlimited-SVG](https://huggingface.co/nynxz/Unlimited-SVG)**:
 
 ```
-https://huggingface.co/nynxz/Unlimited-SVG/resolve/main/unlimited_svg_bf16.safetensors
+https://huggingface.co/nynxz/Unlimited-SVG/resolve/main/text_encoders/unlimited_svg_bf16.safetensors
 ```
 
 Place it in `ComfyUI/models/text_encoders/` and load it with ComfyUI's stock **Load CLIP** (`CLIPLoader`) node (any `type` setting works — Unlimited-SVG is auto-detected from its weights).
