@@ -80,7 +80,7 @@ def main() -> None:
     node_list = asyncio.run(ext.get_node_list())
     node_ids = [n.define_schema().node_id for n in node_list]
     print("Registered V3 nodes:", node_ids)
-    assert len(node_list) == 4
+    assert len(node_list) == 6
 
     nodes = pack.unlimited_svg.nodes
     os.makedirs(args.out, exist_ok=True)
@@ -149,6 +149,15 @@ def main() -> None:
     save_res = stock_images.SaveSVGNode.execute(svg_obj, filename_prefix="svg/UnlimitedSVG_test")
     assert save_res.ui and len(save_res.ui["images"]) == 1
     print("Stock SaveSVGNode UI result:", save_res.ui["images"][0].filename)
+
+    # 4. Verify AnimateSVGShowcase + SaveGIF
+    (anim_frames,) = nodes.AnimateSVGShowcase.execute(
+        svg_obj, image=image, layout="triptych", num_frames=16, hold_frames=4, panel_height=256
+    ).args
+    assert anim_frames.shape[0] == 20
+    gif_res = nodes.SaveGIF.execute(anim_frames, filename_prefix="svg/UnlimitedSVG_e2e", fps=10.0)
+    assert gif_res.ui and gif_res.ui.get("animated") == (True,)
+    print("AnimateSVGShowcase + SaveGIF result:", anim_frames.shape, gif_res.ui["images"][0].filename)
     print("ALL E2E CHECKS PASSED!")
 
 

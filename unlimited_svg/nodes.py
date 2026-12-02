@@ -12,8 +12,12 @@ import os
 import random
 
 import folder_paths
+import numpy as np
+import torch
 from comfy_api.latest import IO, UI
+from PIL import Image
 
+from .animate import render_svg_timelapse
 from .integration import UnlimitedSVGTE
 from .model import DEFAULT_PROMPT, crop_svg_viewbox, extract_svg
 
@@ -325,8 +329,256 @@ class StringToSVG(IO.ComfyNode):
         return IO.NodeOutput(_make_svg_object([svg_xml]))
 
 
+class AnimateSVGShowcase(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="UnlimitedSVG_AnimateSVG",
+            display_name="Unlimited-SVG Animate Showcase",
+            category=CAT,
+            search_aliases=[
+                "animate svg",
+                "svg timelapse",
+                "svg gif",
+                "svg showcase",
+                "svg to video",
+                "rasterize svg",
+            ],
+            description=(
+                "Render a progressive shape-by-shape drawing animation of an SVG (matching Baidu Unlimited-SVG's "
+                "3-panel showcase GIF: Original Image | Progressive SVG + Pointer Cursor | Live Syntax-Highlighted Code). "
+                "Outputs an IMAGE batch ready for Save GIF, stock Create Video -> Save Video, or Save Animated WEBP."
+            ),
+            inputs=[
+                IO.SVG.Input("svg", tooltip="Native ComfyUI SVG from Unlimited-SVG Image to SVG or String to SVG."),
+                IO.Image.Input(
+                    "image",
+                    optional=True,
+                    tooltip="Optional original input image shown in the left panel for triptych / side_by_side layouts.",
+                ),
+                IO.Combo.Input(
+                    "layout",
+                    options=["triptych", "side_by_side", "svg_and_code", "svg_only"],
+                    default="triptych",
+                    tooltip="triptych = [Original | Progressive SVG | Live SVG Code]; falls back gracefully if image is unconnected.",
+                ),
+                IO.Int.Input(
+                    "num_frames",
+                    default=60,
+                    min=1,
+                    max=600,
+                    step=1,
+                    tooltip="Number of progressive drawing frames (use num_frames=1, hold_frames=0, layout=svg_only for a single rasterized SVG image).",
+                ),
+                IO.Int.Input(
+                    "hold_frames",
+                    default=12,
+                    min=0,
+                    max=240,
+                    step=1,
+                    tooltip="Extra pause frames at the end showing the finished SVG cleanly without the pointer cursor.",
+                ),
+                IO.Int.Input(
+                    "panel_height",
+                    default=384,
+                    min=128,
+                    max=2048,
+                    step=2,
+                    tooltip="Height in pixels of each panel; widths are derived from the image/SVG aspect ratio and rounded even for video encoders.",
+                ),
+                IO.Boolean.Input(
+                    "show_cursor",
+                    default=True,
+                    tooltip="Overlay an animated pointer cursor tracking each newly drawn shape.",
+                ),
+                IO.Combo.Input(
+                    "code_theme",
+                    options=["light", "dark"],
+                    default="light",
+                    advanced=True,
+                    tooltip="Color theme for the live scrolling SVG XML code panel (light matches Baidu's demo GIF).",
+                ),
+                IO.Boolean.Input(
+                    "auto_crop_to_image",
+                    default=True,
+                    advanced=True,
+                    tooltip="Align a square 1024x1024 Unlimited-SVG viewBox to the input image's aspect ratio so the original and SVG panels match 1:1.",
+                ),
+                IO.Int.Input(
+                    "index",
+                    default=0,
+                    min=0,
+                    max=4096,
+                    step=1,
+                    advanced=True,
+                    tooltip="Batch index to animate when multiple SVGs/images are passed.",
+                ),
+            ],
+            outputs=[
+                IO.Image.Output(
+                    display_name="images",
+                    tooltip="Rendered animation frames (N, H, W, 3); connect to Save GIF, Create Video -> Save Video, or Save Animated WEBP.",
+                )
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        svg: IO.SVG.Type,
+        image=None,
+        layout: str = "triptych",
+        num_frames: int = 60,
+        hold_frames: int = 12,
+        panel_height: int = 384,
+        show_cursor: bool = True,
+        code_theme: str = "light",
+        auto_crop_to_image: bool = True,
+        index: int = 0,
+    ) -> IO.NodeOutput:
+        if not svg.data:
+            raise ValueError("Unlimited-SVG Animate Showcase received an empty SVG batch.")
+
+        import comfy.model_management
+        import comfy.utils
+
+        idx = min(max(0, int(index)), len(svg.data) - 1)
+        buf = svg.data[idx]
+        buf.seek(0)
+        svg_text = buf.read().decode("utf-8")
+
+        orig_np = None
+        if image is not None:
+            img_idx = min(idx, int(image.shape[0]) - 1)
+            orig_np = image[img_idx].detach().float().cpu().numpy()
+
+        total = max(1, int(num_frames)) + max(0, int(hold_frames))
+        pbar = comfy.utils.ProgressBar(total)
+
+        def _on_progress(step: int, total_steps: int) -> None:
+            pbar.update_absolute(step, total_steps)
+            comfy.model_management.throw_exception_if_processing_interrupted()
+
+        frames_np = render_svg_timelapse(
+            svg_text=svg_text,
+            original_image=orig_np,
+            layout=layout,
+            num_frames=int(num_frames),
+            hold_frames=int(hold_frames),
+            panel_height=int(panel_height),
+            show_cursor=bool(show_cursor),
+            code_theme=code_theme,
+            auto_crop_to_image=bool(auto_crop_to_image),
+            progress_callback=_on_progress,
+        )
+        return IO.NodeOutput(torch.from_numpy(frames_np))
+
+
+class SaveGIF(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="UnlimitedSVG_SaveGIF",
+            display_name="Save GIF",
+            category=CAT,
+            search_aliases=["save gif", "export gif", "animated gif", "unlimited svg gif"],
+            description=(
+                "Save an IMAGE frame sequence as an optimized animated GIF (zero extra dependencies) "
+                "and display the animated preview directly in ComfyUI."
+            ),
+            inputs=[
+                IO.Image.Input("images", tooltip="Animation frame batch (e.g. from Unlimited-SVG Animate Showcase)."),
+                IO.String.Input(
+                    "filename_prefix",
+                    default="svg/UnlimitedSVG",
+                    tooltip="Output filename prefix inside ComfyUI's output directory.",
+                ),
+                IO.Float.Input(
+                    "fps",
+                    default=12.0,
+                    min=0.5,
+                    max=60.0,
+                    step=0.5,
+                    tooltip="Playback frame rate (8-12 fps matches Baidu's Unlimited-SVG showcase GIF).",
+                ),
+                IO.Int.Input(
+                    "loop",
+                    default=0,
+                    min=0,
+                    max=100,
+                    step=1,
+                    advanced=True,
+                    tooltip="Number of animation loops (0 = loop forever).",
+                ),
+                IO.Int.Input(
+                    "max_colors",
+                    default=256,
+                    min=16,
+                    max=256,
+                    step=16,
+                    advanced=True,
+                    tooltip="Adaptive palette colors per frame (lower values shrink GIF file size).",
+                ),
+                IO.Boolean.Input(
+                    "dither",
+                    default=True,
+                    advanced=True,
+                    tooltip="Enable Floyd-Steinberg dithering when quantizing frames to the GIF palette.",
+                ),
+            ],
+            outputs=[IO.Image.Output(display_name="images")],
+            is_output_node=True,
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        images,
+        filename_prefix: str = "svg/UnlimitedSVG",
+        fps: float = 12.0,
+        loop: int = 0,
+        max_colors: int = 256,
+        dither: bool = True,
+    ) -> IO.NodeOutput:
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix,
+            folder_paths.get_output_directory(),
+            int(images.shape[2]),
+            int(images.shape[1]),
+        )
+        file = f"{filename}_{counter:05}_.gif"
+        out_path = os.path.join(full_output_folder, file)
+
+        arr = (images.detach().float().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+        dither_mode = Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE
+        colors = max(16, min(256, int(max_colors)))
+        pil_frames = [
+            Image.fromarray(frame[..., :3], mode="RGB").quantize(
+                colors=colors,
+                method=Image.Quantize.MEDIANCUT,
+                dither=dither_mode,
+            )
+            for frame in arr
+        ]
+        duration_ms = max(20, int(round(1000.0 / max(0.5, float(fps)))))
+        pil_frames[0].save(
+            out_path,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=max(0, int(loop)),
+            optimize=True,
+            disposal=2,
+        )
+        results = [UI.SavedResult(filename=file, subfolder=subfolder, type=IO.FolderType.output)]
+        return IO.NodeOutput(images, ui={"images": results, "animated": (True,)})
+
+
 NODES = [
     UnlimitedSVGImageToSVG,
+    AnimateSVGShowcase,
+    SaveGIF,
     PreviewSVG,
     SVGToString,
     StringToSVG,

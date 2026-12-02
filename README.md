@@ -39,21 +39,22 @@ python scripts/convert.py \
 
 This stacks the 64 experts per MoE layer into ComfyUI `MoEExperts` 3D banks (2,710 → 620 tensors, ~14× faster load), strips the unused CLIP `patch_embedding` tensor, and embeds the compressed tokenizer (~1.9 MB) inside the `.safetensors` file.
 
-## Workflow
+## Workflows
 
-Drag **[example_workflows/unlimited_svg_image_to_svg.json](example_workflows/unlimited_svg_image_to_svg.json)** into ComfyUI (or replace `Load Image` with any image generation pipeline):
+- **[example_workflows/unlimited_svg_image_to_svg.json](example_workflows/unlimited_svg_image_to_svg.json)** — Image → SVG with live preview and stock `Save SVG`.
+- **[example_workflows/unlimited_svg_showcase_gif.json](example_workflows/unlimited_svg_showcase_gif.json)** — Image → SVG → 3-panel progressive drawing showcase exported as an animated GIF (or connect `images` to stock **Create Video → Save Video** for MP4/WebM).
 
 ```
-[Load / Generate Image]
-   │ IMAGE    │ MASK (optional alpha)
-   ▼          ▼
-[Load CLIP]  (unlimited_svg_bf16.safetensors)
-   │ CLIP
-   ▼
-[Unlimited-SVG Image to SVG]
-   │ svg (SVG)               │ svg_text (STRING)
-   ▼
-[Preview SVG] ──► [Save SVG] (ComfyUI stock SaveSVGNode)
+[Load / Generate Image] ─────────────────────────────┐
+   │ IMAGE    │ MASK (optional alpha)                │ IMAGE
+   ▼          ▼                                      ▼
+[Load CLIP]  (unlimited_svg_bf16.safetensors)   [Unlimited-SVG Animate Showcase]
+   │ CLIP                                            ▲          │ IMAGE (frames)
+   ▼                                                 │          ├──► [Save GIF]
+[Unlimited-SVG Image to SVG] ────────────────────────┤          └──► [Create Video] ──► [Save Video]
+   │ svg (SVG)               │ svg_text (STRING)     │
+   ▼                                                 │
+[Preview SVG] ──► [Save SVG] (stock SaveSVGNode)
 ```
 
 ## Nodes (`image/svg`)
@@ -67,6 +68,20 @@ Drag **[example_workflows/unlimited_svg_image_to_svg.json](example_workflows/unl
 - `max_tokens`: up to `32,768` (default `30,000`, `step = 1`, auto-clamped to remaining 32,768 context after visual/prompt prefix; complex illustrations frequently exceed 10,000 tokens).
 - `auto_close_svg` (advanced, default `True`): if generation hits `max_tokens` before `</svg>`, cleanly trims any partial trailing tag and closes open XML elements so the output remains valid, renderable SVG.
 - `crop_to_aspect` (advanced, default `False`): adjusts the root `<svg>` `viewBox`, `width`, and `height` to the input image's original aspect ratio, removing square letterbox margins without altering paths.
+
+### Unlimited-SVG Animate Showcase (`UnlimitedSVG_AnimateSVG`)
+`SVG` (+ optional `IMAGE`) → `IMAGE` (frame sequence)
+- Zero-dependency incremental SVG rasterizer (pure Python + NumPy + Pillow, 2×2 anti-aliased `nonzero`/`evenodd` fills, linear & radial gradients, strokes, `<use>` transforms, and opacity) that renders a progressive shape-by-shape drawing timelapse matching Baidu Unlimited-SVG's demo GIF.
+- **Layouts:**
+  - `triptych` (default) — `[ Original Image | Progressive SVG + Pointer Cursor | Live Syntax-Highlighted SVG Code ]`
+  - `side_by_side` — `[ Original Image | Progressive SVG ]`
+  - `svg_and_code` — `[ Progressive SVG | Live SVG Code ]`
+  - `svg_only` — progressive SVG reveal (set `num_frames = 1`, `hold_frames = 0` to use as a single-frame SVG-to-IMAGE rasterizer)
+- Outputs even-dimension `IMAGE` batches ready for **Save GIF**, stock **Create Video → Save Video** (MP4/WebM), or **Save Animated WEBP**.
+
+### Save GIF (`UnlimitedSVG_SaveGIF`)
+`IMAGE` → `IMAGE` (animated GIF saved to `output/` + inline animated preview)
+- Exports any `IMAGE` batch as an optimized animated GIF via Pillow (zero extra dependencies) with configurable `fps`, `loop`, `max_colors`, and `dither`.
 
 ### Preview SVG (`UnlimitedSVG_PreviewSVG`)
 `SVG` → `SVG` (UI preview)
