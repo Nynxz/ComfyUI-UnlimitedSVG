@@ -344,8 +344,11 @@ def register() -> None:
             model_options = dict(kwargs.get("model_options", {}))
             disable_dynamic = kwargs.get("disable_dynamic", False)
             quant = comfy.utils.detect_layer_quantization(state_dicts[0], "")
+            # Autoregressive generation, not a one-shot encode: stock text_encoder_device() picks CPU on
+            # shared-memory (MPS) and low-VRAM setups, which makes decoding ~20x slower.
             model_options = {
                 "initial_device": comfy.model_management.text_encoder_offload_device(),
+                "load_device": comfy.model_management.get_torch_device(),
                 **model_options,
             }
             if quant is not None:
